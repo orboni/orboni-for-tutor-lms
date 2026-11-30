@@ -1,5 +1,8 @@
 <?php
 
+use TUTOR\Earnings;
+use Tutor\Ecommerce\HooksHandler;
+use Tutor\Models\CourseModel;
 use Tutor\Models\OrderActivitiesModel;
 use Tutor\Models\OrderMetaModel;
 use Tutor\Models\OrderModel;
@@ -19,7 +22,12 @@ defined('ABSPATH') || exit;
  * - expired with nothing paid → a line; the order stays unpaid, so the
  *   student can pay it again from the order list;
  * - a paid order goes back to Pending only when Orboni says money that paid
- *   it left the chain (`payment_reversed`); nothing else downgrades it.
+ *   it left the chain (a `payment_reversed` event, or `review_reason` on the
+ *   session); nothing else downgrades it.
+ *
+ * What Tutor does for a payment is read back from the database. A step it
+ * did not do is tried again by the next webhook, return or check, and is
+ * kept with the order ({@see META_STEP}) until all of them are done.
  *
  * Every line goes into the order's history in Tutor's admin; the student
  * hears only Tutor's own emails.
@@ -39,8 +47,11 @@ class Orboni_Tutor_Orders
 
     public const META_EXPIRES = 'orboni_expires_at';
 
-    /** What was last applied, "id:status:payment_status": the same state twice adds no second line. */
+    /** What was last applied, by page: "status:payment_status". The same state twice adds no second line. */
     public const META_STATE = 'orboni_state';
+
+    /** How far Tutor got with the order's payment, or with taking it back (the constants below). */
+    public const META_STEP = 'orboni_step';
 
     /** The webhook events already taken, so a retry or a replay adds nothing twice. */
     public const META_EVENTS = 'orboni_events';
@@ -54,6 +65,20 @@ class Orboni_Tutor_Orders
 
     public const EXTRA = 'checkout.session.extra_received';
 
+    /** The order is being marked paid; then it is, and its student is being enrolled; then all is done. */
+    private const PAYING = 'paying';
+
+    private const ENROLLING = 'enrolling';
+
+    private const PAID = 'paid';
+
+    /** The order is being taken back; then it is, and its enrolments are being ended; then all is done. */
+    private const REVERSING = 'reversing';
+
+    private const UNENROLLING = 'unenrolling';
+
+    private const REVERSED_STEP = 'reversed';
+
     /** The scheduled read-back (WP-Cron). */
     public const CHECK_HOOK = 'orboni_tutor_check_order';
 
@@ -62,8 +87,16 @@ class Orboni_Tutor_Orders
 
     private const CHECK_AFTER_EXPIRY = [2, 30, 65];
 
-    /** Seconds a lock left by a request that died is waited out. */
-    private const LOCK_SECONDS = 60;
+    /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
+    private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
+
+    /** Minutes, at least, to the next read-back when one could not be done, and the days after the page's end they go on for. */
+    private const CHECK_AGAIN = 15;
+
+    private const CHECK_AGAIN_DAYS = 3;
+
+    /** The order's newest pages read by a check: a student may have paid an older one. */
+    private const PAGES_READ = 10;
 
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
@@ -72,6 +105,9 @@ class Orboni_Tutor_Orders
         'avalanche' => 'Avalanche', 'bitcoin' => 'Bitcoin', 'litecoin' => 'Litecoin', 'dogecoin' => 'Dogecoin',
         'bitcoincash' => 'Bitcoin Cash', 'xrp' => 'XRP Ledger', 'stellar' => 'Stellar',
     ];
+
+    /** @var array<int, bool> the orders Tutor's own step has run for in this request */
+    private static $run = [];
 
     public static function register()
     {
@@ -135,46 +171,90 @@ class Orboni_Tutor_Orders
     }
 
     /**
-     * {@see apply()} with the order loaded fresh under a lock: the webhook
-     * and the buyer's return can land in the same second.
+     * One of the order's sessions read back and applied, with the order to
+     * itself: the webhook, the student's return and a check can land in the
+     * same second, and a session read before the lock could be older than
+     * what another request has applied. A step that fails is logged, and a
+     * later call goes on from it; the event is taken only after them all.
      *
-     * @param  array<string, mixed>  $session
-     * @return bool|null true applied, false an event already taken, null the order is busy
+     * @return array{0: string, 1: array<string, mixed>|null} `applied`,
+     *                                                        `duplicate` (an event already taken) or `none` (no such order); or, to
+     *                                                        be tried again, `busy`, `unavailable` (Orboni did not answer) or
+     *                                                        `failed`. Then the session, when it was read.
      */
-    public static function apply_locked($order_id, array $session, $event = '', $event_id = '')
+    public static function sync($order_id, $session_id, $event = '', $event_id = '')
     {
         $order_id = (int) $order_id;
         $lock = 'orboni_tutor_lock_'.$order_id;
-        // add_option() inserts or fails: one request at a time holds it.
-        if (! add_option($lock, time(), '', false)) {
-            if ((int) get_option($lock) > time() - self::LOCK_SECONDS) {
-                return null;
-            }
-            update_option($lock, time(), false);
+        if (! Orboni_Tutor_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return ['busy', null];
         }
 
+        $session = null;
         try {
             $order = self::get($order_id);
             if (! $order) {
-                return false;
+                self::read(null);
+
+                return ['none', null];
             }
 
+            $taken = self::read(self::meta($order_id, self::META_EVENTS));
+            $taken = is_array($taken) ? $taken : [];
+            if ($event_id !== '' && in_array($event_id, $taken, true)) {
+                return ['duplicate', null];
+            }
+
+            $read = (new Orboni_Tutor_Api(Orboni_Tutor_Settings::secret_key()))->get_session($session_id);
+            if (is_wp_error($read)) {
+                Orboni_Tutor_Log::error(sprintf('Order %d: could not read session %s: %s', $order_id, $session_id, $read->get_error_message()));
+                self::check_again($order_id);
+
+                return ['unavailable', null];
+            }
+            $session = $read;
+
+            self::apply($order, $session, $event);
+
             if ($event_id !== '') {
-                $taken = self::meta($order_id, self::META_EVENTS);
-                $taken = is_array($taken) ? $taken : [];
-                if (in_array($event_id, $taken, true)) {
-                    return false;
-                }
                 $taken[] = $event_id;
                 self::set_meta($order_id, self::META_EVENTS, array_slice($taken, -self::EVENTS_KEPT));
             }
 
-            self::apply($order, $session, $event);
+            return ['applied', $session];
+        } catch (Throwable $e) {
+            Orboni_Tutor_Log::error(sprintf('Order %d, session %s: %s Tried again later.', $order_id, $session_id, $e->getMessage()));
+            self::check_again($order_id);
 
-            return true;
+            return ['failed', $session];
         } finally {
-            delete_option($lock);
+            Orboni_Tutor_Lock::release($lock);
         }
+    }
+
+    /**
+     * What the database just answered, when it did: a read that failed looks
+     * like an order without meta, or a student without an enrolment.
+     *
+     * @template T
+     *
+     * @param  T  $answer
+     * @return T
+     *
+     * @throws RuntimeException when the last query failed
+     */
+    private static function read($answer)
+    {
+        global $wpdb;
+
+        if ((string) $wpdb->last_error !== '') {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- caught in sync() and written to the log.
+            throw new RuntimeException('The database refused a read: '.$wpdb->last_error);
+        }
+
+        return $answer;
     }
 
     /**
@@ -183,7 +263,6 @@ class Orboni_Tutor_Orders
      */
     public static function schedule($order_id, $expires_at)
     {
-        $order_id = (int) $order_id;
         $times = [];
         foreach (self::CHECK_AFTER_CREATED as $minutes) {
             $times[] = time() + $minutes * MINUTE_IN_SECONDS;
@@ -191,35 +270,115 @@ class Orboni_Tutor_Orders
         foreach (self::CHECK_AFTER_EXPIRY as $minutes) {
             $times[] = (int) $expires_at + $minutes * MINUTE_IN_SECONDS;
         }
+        self::schedule_at((int) $order_id, $times);
+    }
 
+    /** @param  list<int>  $times */
+    private static function schedule_at($order_id, array $times)
+    {
         wp_clear_scheduled_hook(self::CHECK_HOOK, [$order_id]);
         foreach (array_unique($times) as $time) {
             wp_schedule_single_event($time, self::CHECK_HOOK, [$order_id]);
         }
     }
 
-    /** A scheduled read-back. */
+    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
+    private static function check_again($order_id)
+    {
+        $past = time() - (int) self::meta($order_id, self::META_EXPIRES);
+        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
+        $next = wp_next_scheduled(self::CHECK_HOOK, [$order_id]);
+        if (($next === false || $next > $at) && $past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+            wp_schedule_single_event($at, self::CHECK_HOOK, [$order_id]);
+        }
+    }
+
+    /** A scheduled read-back: every page of the order, the oldest first. */
     public static function check($order_id)
     {
-        $order = self::get((int) $order_id);
-        $secret = Orboni_Tutor_Settings::secret_key();
-        if (! $order || $secret === '' || $order->payment_status === OrderModel::PAYMENT_PAID) {
+        $order_id = (int) $order_id;
+        if (! self::get($order_id) || Orboni_Tutor_Settings::secret_key() === '') {
             return;
         }
 
-        $id = (string) self::meta($order->id, self::META_SESSION);
-        if ($id === '') {
-            return;
+        foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
+            self::sync($order_id, $id);
+        }
+    }
+
+    /** Paid or taken back, with a step Tutor has not done yet. */
+    public static function unfinished($order_id)
+    {
+        return in_array(self::step($order_id), [self::PAYING, self::ENROLLING, self::REVERSING, self::UNENROLLING], true);
+    }
+
+    /** '' for an order paid before 1.0.2, which kept none. */
+    private static function step($order_id)
+    {
+        return (string) self::read(self::meta($order_id, self::META_STEP));
+    }
+
+    /** @throws RuntimeException when it was not saved */
+    private static function reach($order_id, $step)
+    {
+        self::set_meta($order_id, self::META_STEP, $step);
+        if (self::step($order_id) !== $step) {
+            throw new RuntimeException('The order\'s step was not saved.');
+        }
+    }
+
+    /**
+     * Paid, or taken back, all of it: read again for two days.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function settle($order_id, $step, array $session)
+    {
+        self::reach($order_id, $step);
+        self::set_state($order_id, $session);
+        self::schedule_at($order_id, array_map(static function ($minutes) {
+            return time() + $minutes * MINUTE_IN_SECONDS;
+        }, self::CHECK_AFTER_PAID));
+    }
+
+    /** @return array<string, string> by page */
+    private static function states($order_id)
+    {
+        $kept = self::meta($order_id, self::META_STATE);
+        if (is_array($kept)) {
+            return $kept;
+        }
+        // Kept before 1.0.2: "id:status:payment_status" of the page read last.
+        $parts = explode(':', (string) $kept);
+
+        return count($parts) === 3 ? [$parts[0] => $parts[1].':'.$parts[2]] : [];
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function state(array $session)
+    {
+        return ($session['status'] ?? '').':'.($session['payment_status'] ?? '');
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function set_state($order_id, array $session)
+    {
+        $states = self::states($order_id);
+        $states[(string) $session['id']] = self::state($session);
+        self::set_meta($order_id, self::META_STATE, $states);
+    }
+
+    /** Money arrived, or is on its way, on another of the order's pages. */
+    private static function elsewhere($order_id, $id)
+    {
+        foreach (self::states($order_id) as $page => $state) {
+            $payment = explode(':', $state)[1] ?? '';
+            if ($page !== $id && in_array($payment, ['processing', 'partially_paid', 'held', 'paid'], true)) {
+                return true;
+            }
         }
 
-        $session = (new Orboni_Tutor_Api($secret))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_Tutor_Log::error(sprintf('Order %d: scheduled check could not read session %s: %s', $order->id, $id, $session->get_error_message()));
-
-            return;
-        }
-
-        self::apply_locked($order->id, $session);
+        return false;
     }
 
     /**
@@ -254,44 +413,65 @@ class Orboni_Tutor_Orders
             return;
         }
 
-        $status = (string) ($session['status'] ?? '');
-        $payment = (string) ($session['payment_status'] ?? '');
-        $state = $id.':'.$status.':'.$payment;
-        $paid_here = $status === 'complete' && $payment === 'paid';
+        $state = self::state($session);
+        $paid_here = $state === 'complete:paid';
+        $taking_back = ! $paid_here && (string) $order->transaction_id === $id && in_array(self::step($order_id), [self::REVERSING, self::UNENROLLING], true);
 
-        if ($order->payment_status === OrderModel::PAYMENT_PAID || in_array($order->payment_status, [OrderModel::PAYMENT_REFUNDED, OrderModel::PAYMENT_PARTIALLY_REFUNDED], true)) {
-            self::after_paid($order, $session, $event, $paid_here, $state);
+        if ($taking_back || in_array($order->payment_status, [OrderModel::PAYMENT_PAID, OrderModel::PAYMENT_REFUNDED, OrderModel::PAYMENT_PARTIALLY_REFUNDED], true)) {
+            self::follow($order, $session, $event);
 
             return;
         }
 
-        if ((string) self::meta($order_id, self::META_STATE) === $state) {
+        if ((self::states($order_id)[$id] ?? '') === $state) {
             return;
         }
-        self::set_meta($order_id, self::META_STATE, $state);
 
-        // Cancelled in the admin (or trashed) before the money came: not brought back by itself.
         if (in_array($order->order_status, [OrderModel::ORDER_CANCELLED, OrderModel::ORDER_TRASH], true)) {
-            if ($paid_here || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
-                self::note($order_id, sprintf(
-                    /* translators: 1: Orboni session id, 2: the amount received, with its currency */
-                    __('A payment arrived for this cancelled order on Orboni session %1$s (%2$s received). The order was left cancelled: restore it, or send the money back from your wallet.', 'orboni-for-tutor-lms'),
-                    $id,
-                    self::money($session, 'amount_received')
-                ));
-                Orboni_Tutor_Log::error(sprintf('Order %d: paid on session %s after it was cancelled.', $order_id, $id));
-            }
-
-            return;
-        }
-
-        if ($paid_here) {
+            self::left_alone($order, $session);
+        } elseif ($paid_here) {
             self::complete($order, $session);
+        } else {
+            self::unpaid($order, $session);
+        }
 
+        self::set_state($order_id, $session);
+    }
+
+    /**
+     * Cancelled in the admin (or trashed) before the money came: not brought
+     * back by itself. Money that arrives anyway is said.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function left_alone($order, array $session)
+    {
+        $payment = (string) ($session['payment_status'] ?? '');
+        if (! in_array($payment, ['processing', 'partially_paid', 'held', 'paid'], true)) {
             return;
         }
 
-        switch ($payment) {
+        self::note($order->id, sprintf(
+            /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+            __('A payment arrived for this cancelled order on Orboni session %1$s (%2$s received). The order was left cancelled: restore it, or send the money back from your wallet.', 'orboni-for-tutor-lms'),
+            (string) $session['id'],
+            self::money($session, 'amount_received')
+        ));
+        Orboni_Tutor_Log::error(sprintf('Order %d: paid on session %s after it was cancelled.', $order->id, $session['id']));
+    }
+
+    /**
+     * What a session that has not paid the order says of it.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function unpaid($order, array $session)
+    {
+        $order_id = (int) $order->id;
+        $id = (string) $session['id'];
+        $status = (string) ($session['status'] ?? '');
+
+        switch ((string) ($session['payment_status'] ?? '')) {
             case 'processing':
                 self::pending($order, $session, __('A payment is on the chain and waiting for confirmations. The order will be marked paid by itself once it is final.', 'orboni-for-tutor-lms'));
 
@@ -324,11 +504,20 @@ class Orboni_Tutor_Orders
                 return;
         }
 
-        if ($status === 'expired' && $payment === 'unpaid' && (string) self::meta($order_id, self::META_SESSION) === $id) {
-            // A payment seen on its way and then gone (dropped from the chain): unpaid again.
-            if ($order->payment_status === OrderModel::PAYMENT_PENDING) {
-                self::set_status($order, OrderModel::ORDER_INCOMPLETE, OrderModel::PAYMENT_UNPAID);
-            }
+        if (self::state($session) !== 'expired:unpaid') {
+            return;
+        }
+
+        // A payment seen on its way and then gone (dropped from the chain): unpaid
+        // again, unless another page has money, or it was paid and taken back.
+        if ($order->payment_status === OrderModel::PAYMENT_PENDING
+            && in_array((string) $order->transaction_id, self::sessions($order_id), true)
+            && self::step($order_id) !== self::REVERSED_STEP
+            && ! self::elsewhere($order_id, $id)) {
+            self::set_status($order, OrderModel::ORDER_INCOMPLETE, OrderModel::PAYMENT_UNPAID);
+            $order = self::get($order_id);
+        }
+        if ($order->payment_status === OrderModel::PAYMENT_UNPAID && (string) self::meta($order_id, self::META_SESSION) === $id) {
             self::note($order_id, __('The Orboni payment page expired with nothing paid. The order stays unpaid: the student can pay it again from their order list.', 'orboni-for-tutor-lms'));
         }
     }
@@ -358,34 +547,255 @@ class Orboni_Tutor_Orders
             return;
         }
 
-        self::note($order->id, self::paid_note($session));
+        self::reach($order->id, self::PAYING);
         self::payment_updated($order, $session, OrderModel::PAYMENT_PAID);
-        Orboni_Tutor_Log::info(sprintf('Order %d: paid by session %s.', $order->id, $session['id']));
+        self::grant((int) $order->id, $session);
     }
 
     /**
-     * A line, and the payment Pending: no Pay button for the student while
+     * What is left of a paid order: its line, then the student's enrolments
+     * and the earnings Tutor did not save when the order was paid.
+     *
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when they are still not all there
+     */
+    private static function grant($order_id, array $session)
+    {
+        if (self::step($order_id) === self::PAYING) {
+            self::note($order_id, self::paid_note($session));
+            self::reach($order_id, self::ENROLLING);
+        }
+
+        $order = self::get($order_id);
+        if (! $order || ! self::granted($order)) {
+            self::manage($order_id, OrderModel::ORDER_COMPLETED);
+            $order = self::get($order_id);
+            if (! $order || ! self::granted($order)) {
+                throw new RuntimeException('Tutor LMS did not enrol the student who paid, or did not save the earnings.');
+            }
+        }
+
+        foreach (self::not_enrolled($order) as $object_id) {
+            self::note($order_id, sprintf(
+                /* translators: %s: a course's title */
+                __('The order is paid, but Tutor LMS does not enrol its student in "%s": it is not published, or its enrolment is closed. Enrol the student by hand, or send the money back from your wallet.', 'orboni-for-tutor-lms'),
+                get_the_title($object_id)
+            ));
+            Orboni_Tutor_Log::error(sprintf('Order %d: paid, but Tutor LMS takes no enrolment in %d.', $order_id, $object_id));
+        }
+
+        self::settle($order_id, self::PAID, $session);
+        Orboni_Tutor_Log::info(sprintf('Order %d: paid by session %s.', $order_id, $session['id']));
+    }
+
+    /**
+     * Money that paid the order left the chain: its payment is Pending
+     * again, and the enrolments it gave are ended until it is paid again.
+     *
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when Tutor did not do a step
+     */
+    private static function take_back($order, array $session)
+    {
+        $order_id = (int) $order->id;
+        if (! in_array(self::step($order_id), [self::REVERSING, self::UNENROLLING], true)) {
+            self::reach($order_id, self::REVERSING);
+        }
+        if ($order->payment_status === OrderModel::PAYMENT_PAID) {
+            self::set_status($order, OrderModel::ORDER_PENDING, OrderModel::PAYMENT_PENDING);
+        }
+        if (self::step($order_id) === self::REVERSING) {
+            self::note($order_id, sprintf(
+                /* translators: %s: the amount still counted as received, with its currency */
+                __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The enrolment is paused until the Orboni dashboard shows it paid again.', 'orboni-for-tutor-lms'),
+                self::money($session, 'amount_received')
+            ));
+            Orboni_Tutor_Log::error(sprintf('Order %d: payment reversed on session %s.', $order_id, $session['id']));
+            self::reach($order_id, self::UNENROLLING);
+        }
+
+        $order = self::get($order_id);
+        if (! $order || self::given($order) || ! self::earned($order)) {
+            self::manage($order_id, OrderModel::ORDER_PENDING);
+            $order = self::get($order_id);
+        }
+        // Tutor looks at one enrolment of a student in a course, which may be an older order's.
+        foreach ($order ? self::given($order) : [] as $enrolment_id) {
+            tutor_utils()->course_enrol_status_change($enrolment_id, 'cancel');
+        }
+        if (! $order || self::given($order) || ! self::earned($order)) {
+            throw new RuntimeException('Tutor LMS did not end the reversed order\'s enrolment, or did not save its earnings.');
+        }
+
+        self::settle($order_id, self::REVERSED_STEP, $session);
+    }
+
+    /**
+     * Tutor's own step after a payment's change, enrolments and earnings,
+     * without its emails and its history line. At most once a request, the
+     * step's run by Tutor itself included: Tutor remembers the enrolments it
+     * has read until the request ends, and a second run could enrol again.
+     */
+    private static function manage($order_id, $order_status)
+    {
+        global $wp_filter;
+
+        if (isset(self::$run[$order_id])) {
+            return;
+        }
+        $hook = $wp_filter['tutor_order_payment_status_changed'] ?? null;
+        foreach ($hook instanceof WP_Hook ? $hook->callbacks : [] as $callbacks) {
+            foreach ($callbacks as $callback) {
+                $handler = is_array($callback['function']) ? $callback['function'][0] : null;
+                if ($handler instanceof HooksHandler) {
+                    self::ready($order_id);
+                    $handler->manage_earnings_and_enrollments($order_status, (int) $order_id);
+
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Before Tutor's step runs: it keeps the earnings of every order of the
+     * request in one list and would save the earlier ones' again.
+     */
+    private static function ready($order_id)
+    {
+        self::$run[(int) $order_id] = true;
+        Earnings::get_instance()->earning_data = [];
+    }
+
+    /** Whether a paid order's student is enrolled wherever Tutor takes the enrolment, and its earnings are saved. */
+    private static function granted($order)
+    {
+        // Changed by an admin meanwhile: Tutor enrols for a completed order only.
+        if ($order->order_status !== OrderModel::ORDER_COMPLETED) {
+            return true;
+        }
+        foreach (self::missing($order) as $object_id) {
+            if (self::takes($object_id)) {
+                return false;
+            }
+        }
+
+        return self::earned($order);
+    }
+
+    /** @return list<int> the order's courses Tutor takes no enrolment in, and its student has none */
+    private static function not_enrolled($order)
+    {
+        return $order->order_status !== OrderModel::ORDER_COMPLETED ? [] : array_values(array_filter(self::missing($order), static function ($object_id) {
+            return ! self::takes($object_id);
+        }));
+    }
+
+    /** Whether Tutor enrols anyone in the course now, asked as it asks it itself. */
+    private static function takes($object_id)
+    {
+        if (is_callable([CourseModel::class, 'is_course_accessible']) && ! CourseModel::is_course_accessible($object_id)) {
+            return false;
+        }
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Tutor LMS's own.
+        $allowed = apply_filters('tutor_allow_course_enrollment', true, $object_id);
+
+        return $allowed && ! is_wp_error($allowed);
+    }
+
+    /**
+     * The order's courses and bundles its student gets: not a gift, which is
+     * somebody else's, nor a plan, whose courses Tutor LMS Pro opens.
+     *
+     * @return list<int>
+     */
+    private static function objects($order)
+    {
+        global $wpdb;
+
+        if ($order->order_type !== OrderModel::TYPE_SINGLE_ORDER || ! get_userdata((int) $order->user_id)) {
+            return [];
+        }
+
+        $objects = [];
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Tutor's own table, read past what Tutor remembers.
+        foreach (self::read($wpdb->get_results($wpdb->prepare("SELECT id, item_id FROM {$wpdb->prefix}tutor_order_items WHERE order_id = %d", (int) $order->id))) as $item) {
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Tutor LMS's own.
+            if (! apply_filters('tutor_is_gift_item', false, $item->id)) {
+                $objects[] = (int) $item->item_id;
+            }
+        }
+
+        return $objects;
+    }
+
+    /** @return list<int> the order's courses its student is not enrolled in */
+    private static function missing($order)
+    {
+        return array_values(array_filter(self::objects($order), static function ($object_id) use ($order) {
+            global $wpdb;
+
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- as the database has it, past what Tutor remembers.
+            return ! self::read($wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE post_type = 'tutor_enrolled' AND post_parent = %d AND post_author = %d AND post_status = 'completed' LIMIT 1", $object_id, (int) $order->user_id)));
+        }));
+    }
+
+    /** @return list<int> the open enrolments this order gave its student */
+    private static function given($order)
+    {
+        global $wpdb;
+
+        $given = [];
+        foreach (self::objects($order) as $object_id) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- as the database has it, past what Tutor remembers.
+            $given = array_merge($given, self::read($wpdb->get_col($wpdb->prepare("SELECT p.ID FROM {$wpdb->posts} p INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = '_tutor_enrolled_by_order_id' AND m.meta_value = %s WHERE p.post_type = 'tutor_enrolled' AND p.post_parent = %d AND p.post_author = %d AND p.post_status = 'completed'", (string) $order->id, $object_id, (int) $order->user_id))));
+        }
+
+        return array_map('intval', $given);
+    }
+
+    /** Whether the order's earnings are saved as its status is now; Tutor saves a row for each item. */
+    private static function earned($order)
+    {
+        global $wpdb;
+
+        if (! self::objects($order)) {
+            return true;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Tutor's own table, as it is now.
+        return (bool) self::read($wpdb->get_var($wpdb->prepare("SELECT earning_id FROM {$wpdb->prefix}tutor_earnings WHERE order_id = %d AND order_status = %s LIMIT 1", (int) $order->id, (string) $order->order_status)));
+    }
+
+    /**
+     * The payment Pending, and a line: no Pay button for the student while
      * money is on its way or with the merchant.
      *
      * @param  array<string, mixed>  $session
      */
     private static function pending($order, array $session, $note)
     {
-        self::note($order->id, $note);
         if ($order->payment_status !== OrderModel::PAYMENT_PENDING) {
             self::payment_updated($order, $session, OrderModel::PAYMENT_PENDING);
         }
+        self::note($order->id, $note);
     }
 
     /**
      * Tutor's `tutor_order_payment_updated`, the action its own webhook
      * fires: the order's statuses, its transaction and payload, then the
-     * student's enrolment and the earnings.
+     * student's enrolment and the earnings. Tutor calls the order updated
+     * even when the database refused it, so it is read back.
      *
      * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when the order did not change
      */
     private static function payment_updated($order, array $session, $payment_status)
     {
+        self::ready($order->id);
         // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Tutor LMS's own action, fired as its gateways' webhooks fire it.
         do_action('tutor_order_payment_updated', (object) [
             'id' => (int) $order->id,
@@ -396,64 +806,113 @@ class Orboni_Tutor_Orders
             'earnings' => null,
             'fees' => null,
         ]);
+
+        $now = self::get($order->id);
+        if (! $now || $now->payment_status !== $payment_status || (string) $now->transaction_id !== (string) $session['id']) {
+            throw new RuntimeException('Tutor LMS did not change the order\'s payment status.');
+        }
     }
 
     /**
      * Statuses set directly, for what Tutor's payment update leaves alone: a
      * paid order (it ignores those, so a late failure never unenrols a
-     * student) and an order back to unpaid.
+     * student) and an order back to unpaid. Tutor hears of it once it is so:
+     * it ends enrolments on that, whatever the order is.
+     *
+     * @throws RuntimeException when the order did not change
      */
     private static function set_status($order, $order_status, $payment_status)
     {
-        $model = new OrderModel;
-        $updated = $model->update_order((int) $order->id, [
+        (new OrderModel)->update_order((int) $order->id, [
             'order_status' => $order_status,
             'payment_status' => $payment_status,
             'updated_at_gmt' => current_time('mysql', true),
         ]);
-        if ($updated) {
-            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Tutor LMS's own action, fired as its admin fires it after a status change.
-            do_action('tutor_order_payment_status_changed', (int) $order->id, $order->payment_status, $payment_status);
+        $now = self::get($order->id);
+        if (! $now || $now->order_status !== $order_status || $now->payment_status !== $payment_status) {
+            throw new RuntimeException('Tutor LMS did not change the order\'s statuses.');
         }
+
+        self::ready($order->id);
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Tutor LMS's own action, fired as its admin fires it after a status change.
+        do_action('tutor_order_payment_status_changed', (int) $order->id, $order->payment_status, $payment_status);
     }
 
-    /** @param  array<string, mixed>  $session */
-    private static function after_paid($order, array $session, $event, $paid_here, $state)
+    /**
+     * An order that is or was paid: the rest of a step that failed, its
+     * money gone or back, and money on another page.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $event  the webhook's type, when a webhook brought it
+     *
+     * @throws RuntimeException when Tutor did not do a step
+     */
+    private static function follow($order, array $session, $event)
     {
+        $order_id = (int) $order->id;
         $id = (string) $session['id'];
+        $state = self::state($session);
+        $paid_here = $state === 'complete:paid';
+        $new = (self::states($order_id)[$id] ?? '') !== $state;
 
-        if ((string) $order->transaction_id === $id) {
-            if ($event === self::REVERSED && ! $paid_here && $order->payment_status === OrderModel::PAYMENT_PAID) {
-                // Recorded, so the session paid in full again marks the order paid again.
-                self::set_meta($order->id, self::META_STATE, $state);
-                self::note($order->id, sprintf(
-                    /* translators: %s: the amount still counted as received, with its currency */
-                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The enrolment is paused until the Orboni dashboard shows it paid again.', 'orboni-for-tutor-lms'),
+        // No transaction: an admin marked it paid by hand, as one does who has seen this money.
+        if ($paid_here && $new && (string) $order->transaction_id === '' && $order->payment_method === Orboni_Tutor_Settings::ID) {
+            self::note($order_id, sprintf(
+                /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+                __('This order was marked paid by hand, and Orboni shows its payment page %1$s paid: %2$s received. Check whether the student also paid another way before sending anything back.', 'orboni-for-tutor-lms'),
+                $id,
+                self::money($session, 'amount_received')
+            ));
+            self::set_state($order_id, $session);
+
+            return;
+        }
+
+        // Another of the order's sessions paid too, or it was paid another way.
+        if ((string) $order->transaction_id !== $id) {
+            if ($paid_here && $new) {
+                self::note($order_id, sprintf(
+                    /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+                    __('This order was already paid, and another payment page (%1$s) was paid as well: %2$s. Send it back to the student from your wallet.', 'orboni-for-tutor-lms'),
+                    $id,
                     self::money($session, 'amount_received')
                 ));
-                self::set_status($order, OrderModel::ORDER_PENDING, OrderModel::PAYMENT_PENDING);
-                Orboni_Tutor_Log::error(sprintf('Order %d: payment reversed on session %s.', $order->id, $id));
-            } elseif ($event === self::EXTRA) {
-                self::note($order->id, sprintf(
-                    /* translators: %s: the amount received in all, with its currency */
-                    __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the student asks.', 'orboni-for-tutor-lms'),
-                    self::money($session, 'amount_received')
-                ));
+                self::set_state($order_id, $session);
+                Orboni_Tutor_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order_id, $id));
             }
 
             return;
         }
 
-        // Another of the order's sessions paid too, or the order was marked paid by hand.
-        if ($paid_here && (string) self::meta($order->id, self::META_STATE) !== $state) {
-            self::set_meta($order->id, self::META_STATE, $state);
-            self::note($order->id, sprintf(
-                /* translators: 1: Orboni session id, 2: the amount received, with its currency */
-                __('This order was already paid, and another payment page (%1$s) was paid as well: %2$s. Send it back to the student from your wallet.', 'orboni-for-tutor-lms'),
-                $id,
+        $step = self::step($order_id);
+        $left = ! $paid_here && ($event === self::REVERSED || ($session['review_reason'] ?? '') === 'reversed');
+
+        if (in_array($order->payment_status, [OrderModel::PAYMENT_REFUNDED, OrderModel::PAYMENT_PARTIALLY_REFUNDED], true)
+            || in_array($order->order_status, [OrderModel::ORDER_CANCELLED, OrderModel::ORDER_TRASH], true)) {
+            // Cancelled or refunded by an admin: left so, but said, before anyone sends back what never came.
+            if ($left && $new) {
+                self::note($order_id, sprintf(
+                    /* translators: %s: the amount still counted as received, with its currency */
+                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The order was left as it is.', 'orboni-for-tutor-lms'),
+                    self::money($session, 'amount_received')
+                ));
+                self::set_state($order_id, $session);
+                Orboni_Tutor_Log::error(sprintf('Order %d: payment reversed on session %s, the order left as it is.', $order_id, $id));
+            }
+        } elseif ($paid_here) {
+            if (! in_array($step, ['', self::PAID], true)) {
+                self::grant($order_id, $session);
+            }
+        } elseif (in_array($step, [self::REVERSING, self::UNENROLLING], true) || ($left && $step !== self::REVERSED_STEP)) {
+            self::take_back($order, $session);
+        }
+
+        if ($event === self::EXTRA) {
+            self::note($order_id, sprintf(
+                /* translators: %s: the amount received in all, with its currency */
+                __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the student asks.', 'orboni-for-tutor-lms'),
                 self::money($session, 'amount_received')
             ));
-            Orboni_Tutor_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order->id, $id));
         }
     }
 

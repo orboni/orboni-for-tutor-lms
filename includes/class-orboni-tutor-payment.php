@@ -96,13 +96,23 @@ class Orboni_Tutor_Payment extends BasePayment
         // Pay pressed again for the same amount: the session still open is reused,
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
         $existing = (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
-        if ($existing !== '' && (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_AMOUNT) === $priced) {
-            $session = $api->get_session($existing);
-            if (self::reusable($session)) {
-                Orboni_Tutor_Log::info(sprintf('Order %d: session %s reused.', $order_id, $existing));
+        $session = $existing !== '' ? $api->get_session($existing) : null;
+        if (self::reusable($session) && (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_AMOUNT) === $priced) {
+            Orboni_Tutor_Log::info(sprintf('Order %d: session %s reused.', $order_id, $existing));
 
-                return $session['url'];
+            return $session['url'];
+        }
+
+        // Paid meanwhile on that page, or with money on its way: the order
+        // follows that, never a second page.
+        if (is_array($session) && self::money_moving($session)) {
+            Orboni_Tutor_Orders::sync($order_id, $existing);
+            $order = Orboni_Tutor_Orders::get($order_id);
+            if ($order && in_array($order->payment_status, [OrderModel::PAYMENT_PAID, OrderModel::PAYMENT_PENDING], true)) {
+                Orboni_Tutor_Plugin::to_placement(OrderModel::ORDER_PLACEMENT_SUCCESS, $order_id);
             }
+
+            throw new Exception(esc_html__('A payment for this order has already arrived or is on its way. Check the order in your order list.', 'orboni-for-tutor-lms'));
         }
 
         // The key is kept while a try fails, so a session Orboni made for a try
@@ -127,10 +137,14 @@ class Orboni_Tutor_Payment extends BasePayment
                 $type.': '.$session->get_error_message()
             ));
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
-            if ($type === 'amount_too_small' || ($type === 'invalid_request_error' && $param === 'amount')) {
+            // Under the minimum of every network it could be paid on.
+            if ($type === 'amount_too_small') {
                 throw new Exception(esc_html__('This order is below the minimum amount for a crypto payment.', 'orboni-for-tutor-lms'));
+            }
+            // Outside Orboni's own limits, at either end.
+            $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
+            if ($type === 'invalid_request_error' && $param === 'amount') {
+                throw new Exception(esc_html__('This amount is too small or too large for a crypto payment.', 'orboni-for-tutor-lms'));
             }
 
             throw new Exception(esc_html(self::unavailable()));
@@ -146,8 +160,15 @@ class Orboni_Tutor_Payment extends BasePayment
         $known[] = $session['id'];
         $expires = (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS;
 
-        Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_SESSION, $session['id']);
+        // Saved before the student sees the page: a payment on a page the order
+        // does not know would be nobody's. The same page comes back on the next try.
         Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_SESSIONS, array_values(array_unique($known)));
+        if (! in_array($session['id'], Orboni_Tutor_Orders::sessions($order_id), true)) {
+            Orboni_Tutor_Log::error(sprintf('Order %d: session %s was not saved with the order.', $order_id, $session['id']));
+
+            throw new Exception(esc_html(self::unavailable()));
+        }
+        Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_SESSION, $session['id']);
         Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_AMOUNT, $priced);
         Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_ATTEMPT, $attempt);
         Orboni_Tutor_Orders::set_meta($order_id, Orboni_Tutor_Orders::META_EXPIRES, $expires);
@@ -176,6 +197,16 @@ class Orboni_Tutor_Payment extends BasePayment
             && ($session['status'] ?? '') === 'open'
             && is_string($session['url'] ?? null)
             && (int) ($session['expires_at'] ?? 0) > time() + self::REUSE_MIN_SECONDS;
+    }
+
+    /**
+     * Money arrived, or is on its way, on this session: a payment the order follows.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function money_moving(array $session)
+    {
+        return in_array((string) ($session['payment_status'] ?? ''), ['processing', 'partially_paid', 'held', 'paid'], true);
     }
 
     /**
@@ -250,23 +281,23 @@ class Orboni_Tutor_Payment extends BasePayment
 
         $order = Orboni_Tutor_Orders::get((int) $reference);
         if (! $order || ! in_array($id, Orboni_Tutor_Orders::sessions($order->id), true)) {
+            global $wpdb;
+            if ((string) $wpdb->last_error !== '') {
+                // The order could not be read, which is not the same as none.
+                self::answer(503, 'failed');
+            }
             Orboni_Tutor_Log::info(sprintf('Webhook %s for session %s: no order of this site has it.', $type, $id));
             self::answer(200, 'ignored');
         }
 
-        $session = (new Orboni_Tutor_Api($key))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_Tutor_Log::error(sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $order->id, $id, $session->get_error_message()));
-            self::answer(503, 'retry_later');
-        }
+        [$result] = Orboni_Tutor_Orders::sync($order->id, $id, $type, (string) ($event['id'] ?? ''));
+        Orboni_Tutor_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order->id, $result));
 
-        $taken = Orboni_Tutor_Orders::apply_locked($order->id, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            self::answer(503, 'busy');
+        // Not all done: Orboni sends it again.
+        if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
+            self::answer(503, $result);
         }
-
-        Orboni_Tutor_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order->id, $taken ? 'applied' : 'already taken'));
-        self::answer(200, $taken ? 'received' : 'duplicate');
+        self::answer(200, $result === 'applied' ? 'received' : $result);
     }
 
     /**

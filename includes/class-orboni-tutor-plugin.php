@@ -166,26 +166,28 @@ class Orboni_Tutor_Plugin
         $id = (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
         $secret = Orboni_Tutor_Settings::secret_key();
         $session = null;
-        if ($id !== '' && $secret !== '' && $order->payment_status !== OrderModel::PAYMENT_PAID) {
+        if ($id !== '' && $secret !== '' && ($order->payment_status !== OrderModel::PAYMENT_PAID || Orboni_Tutor_Orders::unfinished($order_id))) {
             $api = new Orboni_Tutor_Api($secret);
-            $session = $action === 'cancel' ? $api->expire_session($id) : $api->get_session($id);
-            // Closed already (it ran out, or was paid): read as it is.
-            if ($action === 'cancel' && is_wp_error($session)) {
-                $session = $api->get_session($id);
+            if ($action === 'cancel') {
+                // Refused when it is closed already (it ran out, or was paid): read below as it is.
+                $api->expire_session($id);
             }
-            if (is_wp_error($session)) {
-                Orboni_Tutor_Log::error(sprintf('Order %d: could not read session %s on the student\'s return: %s', $order_id, $id, $session->get_error_message()));
-                $session = null;
-            } else {
-                Orboni_Tutor_Orders::apply_locked($order_id, $session);
-                if ($action === 'cancel' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                    Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
-                }
+            [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
+            if ($result === 'busy') {
+                // The webhook is applying it: read only to tell the student.
+                $read = $api->get_session($id);
+                $session = is_wp_error($read) ? null : $read;
             }
-            $order = Orboni_Tutor_Orders::get($order_id);
+            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
+                Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
+            }
+            $order = Orboni_Tutor_Orders::get($order_id) ?: $order;
         }
 
-        if (in_array($order->payment_status, [OrderModel::PAYMENT_PAID, OrderModel::PAYMENT_PENDING], true)) {
+        // Paid, but not on the order yet (a step to be tried again): never "Payment failed".
+        $arrived = is_array($session) && Orboni_Tutor_Payment::money_moving($session)
+            && ! in_array($order->order_status, [OrderModel::ORDER_CANCELLED, OrderModel::ORDER_TRASH], true);
+        if ($arrived || in_array($order->payment_status, [OrderModel::PAYMENT_PAID, OrderModel::PAYMENT_PENDING], true)) {
             self::to_placement(OrderModel::ORDER_PLACEMENT_SUCCESS, $order_id);
         }
 
@@ -211,7 +213,7 @@ class Orboni_Tutor_Plugin
     }
 
     /** Tutor's own "Order Confirmed" or "Payment failed" page for the order. */
-    private static function to_placement($status, $order_id, $message = '')
+    public static function to_placement($status, $order_id, $message = '')
     {
         $args = ['tutor_order_placement' => $status, 'order_id' => (int) $order_id];
         if ($message !== '') {
@@ -228,7 +230,8 @@ class Orboni_Tutor_Plugin
     public static function success_message($message, $order_id, $order_status = null)
     {
         $order = Orboni_Tutor_Orders::get((int) $order_id);
-        if (! $order || $order->payment_method !== Orboni_Tutor_Settings::ID || $order->payment_status !== OrderModel::PAYMENT_PENDING || ! self::is_students($order)) {
+        if (! $order || $order->payment_method !== Orboni_Tutor_Settings::ID || ! self::is_students($order)
+            || ($order->payment_status !== OrderModel::PAYMENT_PENDING && ! Orboni_Tutor_Orders::unfinished($order_id))) {
             return $message;
         }
 

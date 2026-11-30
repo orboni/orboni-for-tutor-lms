@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for Tutor LMS
  * Plugin URI:        https://orboni.com/docs/tutor-lms
  * Description:       Sell courses for crypto — USDT, USDC, BTC, ETH and more — paid straight to your own wallets. A payment method for Tutor LMS's own checkout; Orboni never holds your money.
- * Version:           1.0.1
+ * Version:           1.0.2
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  tutor
@@ -16,13 +16,13 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_TUTOR_VERSION', '1.0.1');
+define('ORBONI_TUTOR_VERSION', '1.0.2');
 define('ORBONI_TUTOR_FILE', __FILE__);
 define('ORBONI_TUTOR_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_TUTOR_URL', plugin_dir_url(__FILE__));
 
 /** The Tutor LMS whose own checkout and payment gateways this is written against. */
-define('ORBONI_TUTOR_MIN_TUTOR', '3.0.0');
+define('ORBONI_TUTOR_MIN_TUTOR', '3.9.9');
 
 /**
  * The plugin's classes, loaded when first named. Three of them extend Tutor's
@@ -45,7 +45,7 @@ spl_autoload_register(static function ($class) {
 
 add_action('plugins_loaded', 'orboni_tutor_init', 20);
 
-/** Hooks in once Tutor LMS 3.0+, with its own checkout, is there. */
+/** Hooks in once Tutor LMS 3.9.9+, with its own checkout, is there. */
 function orboni_tutor_init()
 {
     if (! defined('TUTOR_VERSION') || version_compare(TUTOR_VERSION, ORBONI_TUTOR_MIN_TUTOR, '<') || ! class_exists('\Tutor\PaymentGateways\GatewayBase')) {
@@ -57,7 +57,7 @@ function orboni_tutor_init()
     Orboni_Tutor_Plugin::register();
 }
 
-/** Shown on the Plugins screen only, to whoever can activate plugins, while Tutor LMS is missing or older than 3.0. */
+/** Shown on the Plugins screen only, to whoever can activate plugins, while Tutor LMS is missing or older than 3.9.9. */
 function orboni_tutor_missing_notice()
 {
     $screen = function_exists('get_current_screen') ? get_current_screen() : null;
@@ -66,7 +66,7 @@ function orboni_tutor_missing_notice()
     }
 
     echo '<div class="notice notice-warning"><p>'.esc_html(sprintf(
-        /* translators: %s: the least Tutor LMS version, e.g. 3.0.0 */
+        /* translators: %s: the least Tutor LMS version, e.g. 3.9.9 */
         __('Orboni for Tutor LMS needs Tutor LMS %s or later, active.', 'orboni-for-tutor-lms'),
         ORBONI_TUTOR_MIN_TUTOR
     )).'</p></div>';

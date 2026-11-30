@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, usdt, bitcoin, tutor lms
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -43,7 +43,7 @@ Your site can sell in US dollars, euros, pounds, Swiss francs, złoty, Czech kor
 
 == Installation ==
 
-1. Install and activate the plugin (Tutor LMS 3.0 or later must be active, monetised by Tutor LMS itself).
+1. Install and activate the plugin (Tutor LMS 3.9.9 or later must be active, monetised by Tutor LMS itself).
 2. Sign up at [orboni.com](https://orboni.com), add a project and set the wallet addresses you want to be paid to.
 3. In the Orboni dashboard, under Developers → API keys, copy the secret key. Use a test key (`sk_test_…`) first.
 4. In WordPress, go to Tutor LMS → Settings → Payment Methods, open "Crypto (USDT, USDC, BTC and more)" and paste the secret key.
@@ -93,7 +93,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student presses Pay now with "Crypto"**, the plugin sends Orboni the order's total and currency, the courses' titles, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in a few scheduled checks after the payment page is opened and after it expires**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, after it expires and for two days after the order is paid (or its payment taken back)**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/tutor/v1/ecommerce-webhook/orboni`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -107,6 +107,18 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its history.
 
 == Changelog ==
+
+= 1.0.2 =
+* When Tutor LMS cannot finish a paid order (the order itself, the enrolment or the earnings), the plugin tries again, also when Orboni sends the webhook again, instead of taking the payment as done.
+* A paid order is read back for two days, so money that left the chain, or came back, is seen even when its webhook is lost. Taking an order back is tried again too when Tutor LMS could not finish it.
+* Two orders paid in one scheduled run no longer give the first one its earnings twice.
+* Pay pressed again after a payment arrived records the payment instead of opening a second page. A student back while a payment cannot be recorded yet is told it is on its way, not that it failed.
+* The scheduled checks read the order's newest ten payment pages, not only the last one, and an older page holding money keeps the order Pending when a newer one runs out.
+* A line says so when a paid order's course takes no enrolment (it is not published, or its enrolment is closed), or when money left the chain for a cancelled or refunded order, which is left as it is.
+* When an order was marked paid by hand, its Orboni payment adds a line asking you to check it. It is no longer called a second payment to send back.
+* An amount Orboni does not take is named at checkout, instead of "not available right now".
+* A new lock for each order, kept in the database itself.
+* Needs Tutor LMS 3.9.9 or later. On older Tutor LMS the plugin stopped with an error when a student came back from the payment page; there it now only shows a notice on the Plugins screen.
 
 = 1.0.1 =
 * The notice that a newer Tutor LMS is needed shows on the Plugins screen only.
