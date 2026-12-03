@@ -97,6 +97,14 @@ class Orboni_Tutor_Payment extends BasePayment
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
         $existing = (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
         $session = $existing !== '' ? $api->get_session($existing) : null;
+
+        // A page that cannot be read now may be paid, or have money on its way:
+        // no second one is made then. Only a page Orboni does not know is left behind.
+        if (is_wp_error($session) && ! self::not_found($session)) {
+            Orboni_Tutor_Log::error(sprintf('Order %d: could not read session %s, so no new one is made: %s', $order_id, $existing, $session->get_error_message()));
+
+            throw new Exception(esc_html(self::unavailable()));
+        }
         if (self::reusable($session) && (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_AMOUNT) === $priced) {
             Orboni_Tutor_Log::info(sprintf('Order %d: session %s reused.', $order_id, $existing));
 
@@ -197,6 +205,14 @@ class Orboni_Tutor_Payment extends BasePayment
             && ($session['status'] ?? '') === 'open'
             && is_string($session['url'] ?? null)
             && (int) ($session['expires_at'] ?? 0) > time() + self::REUSE_MIN_SECONDS;
+    }
+
+    /** Orboni has no such session (another key's mode, a site moved): nothing can be paid on it. */
+    public static function not_found(WP_Error $error)
+    {
+        $data = $error->get_error_data();
+
+        return $error->get_error_code() === 'orboni_bad_session_id' || (is_array($data) && (int) ($data['status'] ?? 0) === 404);
     }
 
     /**
@@ -335,8 +351,8 @@ class Orboni_Tutor_Payment extends BasePayment
             'client_reference_id' => (string) $order->id,
             'customer_email' => is_email($email) ? $email : null,
             'locale' => str_replace('_', '-', (string) $locale),
-            'success_url' => Orboni_Tutor_Plugin::return_url($order->id, 'return'),
-            'cancel_url' => Orboni_Tutor_Plugin::return_url($order->id, 'cancel'),
+            'success_url' => Orboni_Tutor_Plugin::return_url($order->id, 'return', Orboni_Tutor_Plugin::SESSION_PLACEHOLDER),
+            'cancel_url' => Orboni_Tutor_Plugin::return_url($order->id, 'cancel', Orboni_Tutor_Plugin::SESSION_PLACEHOLDER),
             'metadata' => [
                 'tutor_order_id' => (string) $order->id,
                 'tutor_site' => Orboni_Tutor_Settings::site_key(),

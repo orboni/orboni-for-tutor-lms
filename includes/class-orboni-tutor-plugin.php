@@ -15,6 +15,9 @@ class Orboni_Tutor_Plugin
     /** The query argument of the return and back addresses. */
     public const ACTION_ARG = 'orboni-tutor';
 
+    /** Orboni puts the page's id in its place in the return and back addresses. */
+    public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
+
     public static function register()
     {
         add_filter('tutor_payment_gateways_with_class', [self::class, 'add_gateway_class']);
@@ -122,24 +125,31 @@ class Orboni_Tutor_Plugin
         return esc_url_raw(ORBONI_TUTOR_URL.'assets/images/orboni.svg');
     }
 
-    /** Where Orboni's payment page sends the student: `return` once paid, `cancel` by its back link. */
-    public static function return_url($order_id, $action)
+    /** Where Orboni's payment page sends the student, with the page's id: `return` once paid, `cancel` by its back link. */
+    public static function return_url($order_id, $action, $session = '')
     {
-        return add_query_arg([
+        $url = add_query_arg([
             self::ACTION_ARG => $action,
             'order' => (int) $order_id,
             'key' => Orboni_Tutor_Orders::token($order_id),
         ], home_url('/'));
+
+        // Added as it is: the placeholder's braces are what Orboni looks for.
+        return $session !== '' ? $url.'&session='.$session : $url;
     }
 
     /**
-     * The student back from the payment page. The session is read and
-     * applied first, so the order is right even before the webhook comes, or
-     * without one; then: paid or on its way → Tutor's "Order Confirmed"
-     * page; still open → the same payment page; ran out → Tutor's "Payment
-     * failed" page, saying the order can be paid again. By the page's back
-     * link the page is closed first, and an unpaid order goes back to
-     * Tutor's checkout for it, to pay again or another way.
+     * The student back from the payment page. The page they come from (the
+     * order's current one when the address does not name one of its own)
+     * is read and applied first, so the order is right even before the
+     * webhook comes, or without one; then: paid or on its way → Tutor's
+     * "Order Confirmed" page; still open → that same payment page, never
+     * a newer one; ran out → Tutor's "Payment failed" page, saying the order
+     * can be paid again. By the page's back link that page, and no other, is
+     * closed when it is open with nothing paid on it, and an unpaid order
+     * goes back to Tutor's checkout for it, to pay again or another way; a
+     * payment on it (on its way, part paid, paid) leaves it as it is, and
+     * the student goes where a paid order goes.
      */
     public static function on_return()
     {
@@ -150,6 +160,7 @@ class Orboni_Tutor_Plugin
         $action = sanitize_key(wp_unslash($_GET[self::ACTION_ARG]));
         $order_id = absint(wp_unslash($_GET['order']));
         $key = sanitize_text_field(wp_unslash($_GET['key']));
+        $from = isset($_GET['session']) ? sanitize_text_field(wp_unslash($_GET['session'])) : '';
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
         if (! in_array($action, ['return', 'cancel'], true)) {
             return;
@@ -163,23 +174,27 @@ class Orboni_Tutor_Plugin
             exit;
         }
 
-        $id = (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
+        // The page the student left, when it is one of the order's own; otherwise its current one.
+        $id = in_array($from, Orboni_Tutor_Orders::sessions($order_id), true) ? $from : (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
         $secret = Orboni_Tutor_Settings::secret_key();
         $session = null;
         if ($id !== '' && $secret !== '' && ($order->payment_status !== OrderModel::PAYMENT_PAID || Orboni_Tutor_Orders::unfinished($order_id))) {
             $api = new Orboni_Tutor_Api($secret);
-            if ($action === 'cancel') {
-                // Refused when it is closed already (it ran out, or was paid): read below as it is.
-                $api->expire_session($id);
-            }
             [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
             if ($result === 'busy') {
                 // The webhook is applying it: read only to tell the student.
                 $read = $api->get_session($id);
                 $session = is_wp_error($read) ? null : $read;
             }
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
+            // By its back link the page is closed only while it is open with nothing paid on it.
+            // Orboni's page offers the link while a payment confirms too, and closing any page,
+            // run out ones included, would hold what is on it, or still comes, for review.
+            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+                && ! is_wp_error($api->expire_session($id))) {
+                [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
+                if ($result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
+                    Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
+                }
             }
             $order = Orboni_Tutor_Orders::get($order_id) ?: $order;
         }
@@ -191,7 +206,8 @@ class Orboni_Tutor_Plugin
             self::to_placement(OrderModel::ORDER_PLACEMENT_SUCCESS, $order_id);
         }
 
-        if ($action === 'return' && is_array($session) && Orboni_Tutor_Payment::reusable($session)) {
+        // Still open: the page they came from, never another.
+        if ($action === 'return' && Orboni_Tutor_Payment::reusable($session) && $session['id'] === $id) {
             $host = (string) wp_parse_url($session['url'], PHP_URL_HOST);
             add_filter('allowed_redirect_hosts', static function ($hosts) use ($host) {
                 $hosts[] = $host;
