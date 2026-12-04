@@ -130,6 +130,8 @@ class Orboni_Tutor_Orders
         add_action(self::CHECK_HOOK, [self::class, 'check']);
         // Cancelled or trashed in Tutor's admin, one order or many: after Tutor's own handler.
         add_action('tutor_order_payment_status_changed', [self::class, 'cancelled'], 20, 1);
+        // Deleted for good (the bulk Delete, Tutor's only way): before the rows go.
+        add_action('tutor_before_order_bulk_action', [self::class, 'deleting'], 10, 2);
     }
 
     /** The order's own row, fresh from the database: id, user_id, order_status, payment_status, total_price… */
@@ -420,33 +422,76 @@ class Orboni_Tutor_Orders
 
     /**
      * An order cancelled or put in the trash in Tutor's admin: its pages are
-     * closed at Orboni while they may still be paid. That is while one is
-     * open, and for a day after it expired: Orboni completes a payment that
-     * arrives that late, which would mark the order paid. Closed, what
-     * arrives is held for the merchant's review in the Orboni dashboard. A
-     * page paid meanwhile stays paid: the webhook or a check says so on the
-     * order.
-     *
-     * A payment already on a page is never turned into one held for review:
-     * on its way, part paid while the page is open, or paid and not recorded
-     * here yet, the page is left as it is, and a line says so. Tutor tells
-     * its listeners after the change, so this is all that can be done for
-     * it. And a page this site last saw run out or paid, of an order whose
-     * newest page ended more than LATE_HOURS ago, is not asked about: a bulk
-     * action on old orders sends nothing to Orboni.
+     * closed at Orboni while they may still be paid (`close_pages()`).
      *
      * @param  int  $order_id
      */
     public static function cancelled($order_id)
     {
         $order_id = (int) $order_id;
-        $secret = Orboni_Tutor_Settings::secret_key();
-        $order = $secret !== '' ? self::get($order_id) : null;
+        $order = Orboni_Tutor_Settings::secret_key() !== '' ? self::get($order_id) : null;
         if (! $order || ! in_array($order->order_status, [OrderModel::ORDER_CANCELLED, OrderModel::ORDER_TRASH], true)) {
             return;
         }
 
-        $api = new Orboni_Tutor_Api($secret);
+        self::close_pages($order_id, (string) $order->order_status, true);
+    }
+
+    /**
+     * Orders deleted for good with Tutor's bulk Delete, told before their
+     * rows and their history go: their pages are closed as a cancelled
+     * order's are. A deleted order keeps no history, so only the log says
+     * what was done.
+     *
+     * @param  string  $bulk_action
+     * @param  array<int, int|string>  $bulk_ids
+     */
+    public static function deleting($bulk_action, $bulk_ids = [])
+    {
+        if ($bulk_action !== 'delete' || ! is_array($bulk_ids) || Orboni_Tutor_Settings::secret_key() === '') {
+            return;
+        }
+
+        foreach ($bulk_ids as $order_id) {
+            if ((int) $order_id > 0) {
+                self::close_pages((int) $order_id, 'deleted', false);
+            }
+        }
+    }
+
+    /**
+     * The pages of an order that no longer waits for them (cancelled, in the
+     * trash, deleted for good), closed at Orboni while they may still be
+     * paid. That is while one is open, and for a day after it expired:
+     * Orboni completes a payment that arrives that late, which would mark
+     * the order paid. Closed, what arrives is held for the merchant's review
+     * in the Orboni dashboard. A page paid meanwhile stays paid: the webhook
+     * or a check says so on the order.
+     *
+     * A payment already on a page is never turned into one held for review:
+     * on its way, part paid while the page is open, or paid and not recorded
+     * here yet, the page is left as it is, and a line says so. Tutor tells
+     * its listeners after a cancel, so this is all that can be done for it.
+     *
+     * It is asked inside the admin's request: each page is asked once, with
+     * a short wait, and once Orboni is not reached no other page of this
+     * request is asked (a page that cannot be read is never closed unread; a
+     * line says to check it). A page this site last saw run out or paid, of
+     * an order whose newest page ended more than LATE_HOURS ago, is not
+     * asked about: a bulk action on old orders sends nothing to Orboni.
+     *
+     * @param  int  $order_id
+     * @param  string  $why  for the log: the order's new status, or "deleted"
+     * @param  bool  $noted  whether the order takes a line in its history: not while it is deleted
+     */
+    private static function close_pages($order_id, $why, $noted)
+    {
+        $secret = Orboni_Tutor_Settings::secret_key();
+        if ($secret === '' || self::sessions($order_id) === []) {
+            return;
+        }
+
+        $api = new Orboni_Tutor_Api($secret, true);
         $states = self::states($order_id);
         $ended = (int) self::meta($order_id, self::META_EXPIRES) < time() - self::LATE_HOURS * HOUR_IN_SECONDS;
         foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
@@ -461,23 +506,31 @@ class Orboni_Tutor_Orders
                     // Orboni has no such page: nothing can be paid on it. Otherwise it is not
                     // closed unread, as it may have money on its way; nothing asks again.
                     if (! Orboni_Tutor_Payment::not_found($session)) {
-                        Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s could not be read, so it was not closed: %s', $order_id, $order->order_status, $id, $session->get_error_message()));
-                        self::note($order_id, sprintf(
-                            /* translators: %s: Orboni checkout session id */
-                            __('This order no longer waits for its payment, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it, so that money sent to it later is held for your review.', 'orboni-for-tutor-lms'),
-                            $id
-                        ));
+                        Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s could not be read, so it was not closed: %s', $order_id, $why, $id, $session->get_error_message()));
+                        if ($noted) {
+                            self::note($order_id, sprintf(
+                                /* translators: %s: Orboni checkout session id */
+                                __('This order no longer waits for its payment, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it, so that money sent to it later is held for your review.', 'orboni-for-tutor-lms'),
+                                $id
+                            ));
+                        }
                     }
 
                     continue;
                 }
                 if (self::moving($session, $seen)) {
-                    Orboni_Tutor_Log::info(sprintf('Order %d: %s, but money is on its way on session %s; it was not closed.', $order_id, $order->order_status, $id));
-                    self::note($order_id, sprintf(
-                        /* translators: %s: Orboni checkout session id */
-                        __('This order no longer waits for its payment, but money is on its way on its Orboni payment page %s, so the page was not closed. Check the payment in the Orboni dashboard.', 'orboni-for-tutor-lms'),
-                        $id
-                    ));
+                    $said = sprintf('Order %d: %s, but money is on its way on session %s; it was not closed.', $order_id, $why, $id);
+                    if ($noted) {
+                        Orboni_Tutor_Log::info($said);
+                        self::note($order_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This order no longer waits for its payment, but money is on its way on its Orboni payment page %s, so the page was not closed. Check the payment in the Orboni dashboard.', 'orboni-for-tutor-lms'),
+                            $id
+                        ));
+                    } else {
+                        // No line can say it: always in the log.
+                        Orboni_Tutor_Log::error($said);
+                    }
 
                     continue;
                 }
@@ -488,27 +541,32 @@ class Orboni_Tutor_Orders
                 $session = $api->expire_session($id);
                 if (is_wp_error($session)) {
                     if (! Orboni_Tutor_Payment::not_found($session)) {
-                        Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s could not be closed: %s', $order_id, $order->order_status, $id, $session->get_error_message()));
-                        self::note($order_id, sprintf(
-                            /* translators: %s: Orboni checkout session id */
-                            __('This order no longer waits for its payment, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so that money sent to it is held for your review.', 'orboni-for-tutor-lms'),
-                            $id
-                        ));
+                        Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s could not be closed: %s', $order_id, $why, $id, $session->get_error_message()));
+                        if ($noted) {
+                            self::note($order_id, sprintf(
+                                /* translators: %s: Orboni checkout session id */
+                                __('This order no longer waits for its payment, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so that money sent to it is held for your review.', 'orboni-for-tutor-lms'),
+                                $id
+                            ));
+                        }
                     }
 
                     continue;
                 }
                 // Orboni answers a page it would not close as it is: only closed_at says it was.
                 if (! empty($session['closed_at'])) {
-                    self::note($order_id, sprintf(
-                        /* translators: %s: Orboni checkout session id */
-                        __('This order no longer waits for its payment: its Orboni payment page %s is closed, and money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-tutor-lms'),
-                        $id
-                    ));
+                    Orboni_Tutor_Log::info(sprintf('Order %d: %s, so session %s was closed.', $order_id, $why, $id));
+                    if ($noted) {
+                        self::note($order_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This order no longer waits for its payment: its Orboni payment page %s is closed, and money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-tutor-lms'),
+                            $id
+                        ));
+                    }
                 }
             } catch (Throwable $e) {
-                // A listener of Tutor's: the cancel itself goes on.
-                Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s was not closed: %s', $order_id, $order->order_status, $id, $e->getMessage()));
+                // A listener of Tutor's: the cancel or the delete itself goes on.
+                Orboni_Tutor_Log::error(sprintf('Order %d: %s, but session %s was not closed: %s', $order_id, $why, $id, $e->getMessage()));
             }
         }
     }

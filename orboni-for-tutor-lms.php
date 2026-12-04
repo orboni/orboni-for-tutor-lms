@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for Tutor LMS
  * Plugin URI:        https://orboni.com/docs/tutor-lms
  * Description:       Sell courses for crypto — USDT, USDC, BTC, ETH and more — paid straight to your own wallets. A payment method for Tutor LMS's own checkout; Orboni never holds your money.
- * Version:           1.0.3
+ * Version:           1.0.4
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  tutor
@@ -16,7 +16,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_TUTOR_VERSION', '1.0.3');
+define('ORBONI_TUTOR_VERSION', '1.0.4');
 define('ORBONI_TUTOR_FILE', __FILE__);
 define('ORBONI_TUTOR_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_TUTOR_URL', plugin_dir_url(__FILE__));

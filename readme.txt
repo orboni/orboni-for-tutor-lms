@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, usdt, bitcoin, tutor lms
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.3
+Stable tag: 1.0.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -37,7 +37,7 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 * Underpaid and reversed payments, and payments held for your review, keep the order's payment Pending with a line in its history, so nobody is enrolled by mistake; a reversed payment pauses the enrolment until it is paid again. An overpaid order is marked paid, and a line says how much arrived.
 * A student who presses Pay again gets the same payment page while it has more than five minutes left. An order whose page ran out stays unpaid, and the student pays it again from their order list.
 * The payment page's back link closes that page while nothing is paid on it and brings the student back to Tutor's checkout for the order, to pay again or another way; with a payment on its way, the page is left open and the student is told so. A student back from a page still open, before paying, gets that same page again, never a newer one.
-* An order you cancel or put in the trash has its payment pages closed at Orboni while they could still be paid, so money sent to them later is held for your review instead of paying the order. A page with a payment already on its way is left open, and a line in the order's history asks you to check it in the Orboni dashboard.
+* An order you cancel, put in the trash or delete has its payment pages closed at Orboni while they could still be paid, so money sent to them later is held for your review instead of paying the order. A page with a payment already on its way is left open, and a line in the order's history asks you to check it in the Orboni dashboard.
 * Test keys let you try the whole flow before you take real payments.
 
 Your site can sell in US dollars, euros, pounds, Swiss francs, złoty, Czech koruna, forints, lei, Danish, Swedish and Norwegian kroner, Icelandic krónur, lira, yen, won, yuan, Hong Kong and Singapore dollars, rupees, rupiah, ringgit, pesos (Philippine and Mexican), baht, shekels, Australian, New Zealand and Canadian dollars, reais, rand, hryvnias, Argentine and Chilean pesos, dirhams, riyals, Taiwan dollars and đồng. Orboni turns the price into dollars at the rate of the day (the European Central Bank's, or the market's for a currency the ECB does not publish), and the student pays that in the coin they pick. A payment is worth at least $1.
@@ -94,7 +94,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student presses Pay now with "Crypto"**, the plugin sends Orboni the order's total and currency, the courses' titles, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires, for two weeks while a payment is on its way or held for review, and for two days after the order is paid (or its payment taken back)**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin reads that page and asks Orboni to close it if nothing is paid on it. **When an order is cancelled or put in the trash in Tutor LMS**, the plugin reads those of its payment pages that could still be paid (not one it last saw paid, or run out more than a day ago) and asks Orboni to close those with no payment on its way.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires, for two weeks while a payment is on its way or held for review, and for two days after the order is paid (or its payment taken back)**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin reads that page and asks Orboni to close it if nothing is paid on it. **When an order is cancelled, put in the trash or deleted in Tutor LMS**, the plugin reads those of its payment pages that could still be paid (not one it last saw paid, or run out more than a day ago) and asks Orboni to close those with no payment on its way.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/tutor/v1/ecommerce-webhook/orboni`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -108,6 +108,10 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its history.
 
 == Changelog ==
+
+= 1.0.4 =
+* An order deleted for good with Tutor LMS's bulk Delete has its payment pages closed at Orboni while they could still be paid, as a cancelled or trashed order's are, so money sent to them later is held for your review. Before, its pages stayed open. A deleted order keeps no history, so a page with money on its way, or one that could not be read or closed, is named in the PHP error log, where the plugin writes its errors whatever its Debug log setting.
+* While Orboni cannot be reached, cancelling, trashing or deleting orders, one or many, no longer waits for Orboni page after page (up to 40 seconds each): each payment page is asked once, with a five-second wait, and once Orboni does not answer, the rest of that request's pages are not asked. Each page left unread gets its line in the order's history (a deleted order's, in the PHP error log), asking you to check it in the Orboni dashboard; none is ever closed unread.
 
 = 1.0.3 =
 * The return and back addresses name the payment page. A student back from an older page is taken to that page while it is open, or to "Order Confirmed" once it is paid, never to a newer page; its back link closes that page only.
