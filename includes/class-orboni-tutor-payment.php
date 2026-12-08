@@ -105,7 +105,9 @@ class Orboni_Tutor_Payment extends BasePayment
 
             throw new Exception(esc_html(self::unavailable()));
         }
-        if (self::reusable($session) && (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_AMOUNT) === $priced) {
+        // A coin chosen on it: the student may be paying it, so it is never replaced, whatever time it has left.
+        $open = self::reusable($session) || (Orboni_Tutor_Orders::picking($order, $session) && is_string($session['url'] ?? null));
+        if ($open && (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_AMOUNT) === $priced) {
             Orboni_Tutor_Log::info(sprintf('Order %d: session %s reused.', $order_id, $existing));
 
             return $session['url'];
@@ -384,7 +386,11 @@ class Orboni_Tutor_Payment extends BasePayment
         );
     }
 
-    /** At most `$max` characters, cut at a word with an ellipsis. */
+    /**
+     * At most `$max` characters, cut at a word with an ellipsis. Only the
+     * multibyte functions WordPress provides without mbstring
+     * (`mb_strlen()`, `mb_substr()`); the space looked for is one byte.
+     */
     private static function fit($text, $max)
     {
         $text = trim((string) preg_replace('/\s+/u', ' ', (string) $text), " \t\n\r\0\x0B");
@@ -392,9 +398,9 @@ class Orboni_Tutor_Payment extends BasePayment
             return $text;
         }
         $cut = mb_substr($text, 0, $max - 1);
-        $space = mb_strrpos($cut, ' ');
-        if ($space !== false && $space > $max / 2) {
-            $cut = mb_substr($cut, 0, $space);
+        $space = strrpos($cut, ' ');
+        if ($space !== false && mb_strlen(substr($cut, 0, $space)) > $max / 2) {
+            $cut = substr($cut, 0, $space);
         }
 
         return rtrim($cut, ' ,.;:').'…';

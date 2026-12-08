@@ -15,6 +15,9 @@ class Orboni_Tutor_Plugin
     /** The query argument of the return and back addresses. */
     public const ACTION_ARG = 'orboni-tutor';
 
+    /** On Tutor's checkout after the back link left the page open for the coin chosen on it. */
+    public const LEFT_ARG = 'orboni-left';
+
     /** Orboni puts the page's id in its place in the return and back addresses. */
     public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
 
@@ -27,6 +30,7 @@ class Orboni_Tutor_Plugin
         add_filter('tutor_order_placement_success_message', [self::class, 'success_message'], 10, 3);
 
         add_action('template_redirect', [self::class, 'on_return'], 1);
+        add_action('tutor_before_checkout_order_details', [self::class, 'left_open_notice']);
         add_action('admin_notices', [self::class, 'settings_notices']);
         // Before Tutor LMS Pro's own handler, which removes its gateways' plugins.
         add_action('wp_ajax_tutor_remove_payment_gateway', [self::class, 'remove_from_settings'], 1);
@@ -146,10 +150,12 @@ class Orboni_Tutor_Plugin
      * "Order Confirmed" page; still open → that same payment page, never
      * a newer one; ran out → Tutor's "Payment failed" page, saying the order
      * can be paid again. By the page's back link that page, and no other, is
-     * closed when it is open with nothing paid on it, and an unpaid order
-     * goes back to Tutor's checkout for it, to pay again or another way; a
-     * payment on it (on its way, part paid, paid) leaves it as it is, and
-     * the student goes where a paid order goes.
+     * closed while nobody may be paying it (this order's, open, nothing paid,
+     * within its time, no coin chosen on it), and an unpaid order goes back
+     * to Tutor's checkout for it, to pay again or another way; a page with a
+     * coin chosen is left open, with a line once; a payment on it (on its
+     * way, part paid, paid) leaves it as it is, and the student goes where a
+     * paid order goes.
      */
     public static function on_return()
     {
@@ -178,6 +184,7 @@ class Orboni_Tutor_Plugin
         $id = in_array($from, Orboni_Tutor_Orders::sessions($order_id), true) ? $from : (string) Orboni_Tutor_Orders::meta($order_id, Orboni_Tutor_Orders::META_SESSION);
         $secret = Orboni_Tutor_Settings::secret_key();
         $session = null;
+        $spared = false;
         if ($id !== '' && $secret !== '' && ($order->payment_status !== OrderModel::PAYMENT_PAID || Orboni_Tutor_Orders::unfinished($order_id))) {
             $api = new Orboni_Tutor_Api($secret);
             [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
@@ -186,14 +193,29 @@ class Orboni_Tutor_Plugin
                 $read = $api->get_session($id);
                 $session = is_wp_error($read) ? null : $read;
             }
-            // By its back link the page is closed only while it is open with nothing paid on it.
-            // Orboni's page offers the link while a payment confirms too, and closing any page,
-            // run out ones included, would hold what is on it, or still comes, for review.
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
-                && ! is_wp_error($api->expire_session($id))) {
-                [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
-                if ($result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                    Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
+            // By its back link the page is closed only while nobody may be paying it, as Orboni shows it
+            // just now: this order's, open, nothing paid, within its time, no coin chosen on it. Orboni's
+            // page offers the link while a payment confirms too, and closing any page, run out ones
+            // included, would hold what is on it, or still comes, for review. With a coin chosen an
+            // address was shown, and the student may have sent the payment from an exchange.
+            if ($action === 'cancel' && $result === 'applied' && Orboni_Tutor_Orders::picking($order, $session)) {
+                $spared = true;
+                if (Orboni_Tutor_Orders::spare($order_id, $id)) {
+                    Orboni_Tutor_Orders::note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The student went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still pays this order.', 'orboni-for-tutor-lms'),
+                        $id
+                    ));
+                }
+            } elseif ($action === 'cancel' && $result === 'applied' && Orboni_Tutor_Orders::untouched($order, $session)) {
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    Orboni_Tutor_Log::error(sprintf('Order %d: the student went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                } else {
+                    [$result, $session] = Orboni_Tutor_Orders::sync($order_id, $id);
+                    if ($result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
+                        Orboni_Tutor_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-tutor-lms'));
+                    }
                 }
             }
             $order = Orboni_Tutor_Orders::get($order_id) ?: $order;
@@ -219,13 +241,42 @@ class Orboni_Tutor_Plugin
         }
 
         if ($action === 'cancel' && is_user_logged_in() && OrderModel::get_valid_incomplete_order($order_id, get_current_user_id())) {
-            wp_safe_redirect(add_query_arg('order_id', $order_id, CheckoutController::get_page_url()), 303);
+            $args = $spared ? ['order_id' => $order_id, self::LEFT_ARG => 1] : ['order_id' => $order_id];
+            wp_safe_redirect(add_query_arg($args, CheckoutController::get_page_url()), 303);
             exit;
         }
 
-        self::to_placement(OrderModel::ORDER_PLACEMENT_FAILED, $order_id, $action === 'cancel'
-            ? __('The crypto payment was cancelled. The order stays unpaid: pay it from your order list, with crypto or another way.', 'orboni-for-tutor-lms')
-            : __('The payment page closed before a payment arrived. The order stays unpaid: pay it again from your order list.', 'orboni-for-tutor-lms'));
+        if ($spared) {
+            $said = __('If you already sent the payment to the page you left, it pays this order once it is confirmed. Otherwise the order stays unpaid: pay it from your order list, with crypto or another way.', 'orboni-for-tutor-lms');
+        } elseif ($action === 'cancel') {
+            $said = __('The crypto payment was cancelled. The order stays unpaid: pay it from your order list, with crypto or another way.', 'orboni-for-tutor-lms');
+        } else {
+            $said = __('The payment page closed before a payment arrived. The order stays unpaid: pay it again from your order list.', 'orboni-for-tutor-lms');
+        }
+        self::to_placement(OrderModel::ORDER_PLACEMENT_FAILED, $order_id, $said);
+    }
+
+    /**
+     * Above the order on Tutor's checkout, when the student came back by the
+     * payment page's back link and that page was left open for the coin
+     * chosen on it: a payment already sent to it still counts. Only for the
+     * student's own unpaid order paid with Crypto.
+     */
+    public static function left_open_notice()
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- which notice to show on the student's own order, read only.
+        if (! isset($_GET[self::LEFT_ARG], $_GET['order_id'])) {
+            return;
+        }
+        $order = Orboni_Tutor_Orders::get(absint(wp_unslash($_GET['order_id'])));
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+        if (! $order || $order->payment_method !== Orboni_Tutor_Settings::ID || $order->payment_status !== OrderModel::PAYMENT_UNPAID || ! self::is_students($order)) {
+            return;
+        }
+
+        echo '<div class="tutor-alert tutor-warning tutor-mb-24"><div class="tutor-alert-text">'
+            .esc_html__('If you already sent the payment to the page you left, it pays this order once it is confirmed. Otherwise pay it here, with crypto or another way.', 'orboni-for-tutor-lms')
+            .'</div></div>';
     }
 
     /** Tutor's own "Order Confirmed" or "Payment failed" page for the order. */
