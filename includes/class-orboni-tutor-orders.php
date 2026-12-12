@@ -345,7 +345,8 @@ class Orboni_Tutor_Orders
 
     /**
      * A payment on its way, held for the merchant's review, or part paid on
-     * a page still open, for an order that still waits for it: read back
+     * a page still open, for an order that still waits for it (money on its
+     * way, for any order: on another page of a paid one): read back
      * again, further apart the longer ago its page ended, for 14 days, so
      * the order is marked paid once it is final even when no webhook comes.
      * Orboni watches a transfer on its way that long, and held money
@@ -360,7 +361,9 @@ class Orboni_Tutor_Orders
         }
 
         $order = self::get($order_id);
-        if (! $order || ! self::belongs($order, $session) || ! self::waits($order)) {
+        // Money on its way is watched whatever the order is: on another page of a paid order, its loss
+        // records no event at Orboni, and only a read-back can say it (its line promises one).
+        if (! $order || ! self::belongs($order, $session) || (! self::waits($order) && ($session['payment_status'] ?? '') !== 'processing')) {
             return;
         }
 
@@ -382,15 +385,17 @@ class Orboni_Tutor_Orders
             && ! in_array($order->payment_status, [OrderModel::PAYMENT_PAID, OrderModel::PAYMENT_REFUNDED, OrderModel::PAYMENT_PARTIALLY_REFUNDED], true);
     }
 
-    /** One of the order's pages, as last applied, is watched, and the order still waits for it. */
+    /** One of the order's pages, as last applied, is watched, and the order still waits for it (or it is money on its way, whatever the order is). */
     private static function on_watch($order_id)
     {
         foreach (self::states($order_id) as $state) {
             if (self::watched($state)) {
                 $order = self::get($order_id);
 
-                // Not read now: as it was last seen.
-                return ! $order || self::waits($order);
+                // Not read now: as it was last seen. Money on its way, whatever the order is.
+                return ! $order || self::waits($order) || in_array('processing', array_map(static function ($kept) {
+                    return (explode(':', (string) $kept) + ['', ''])[1];
+                }, self::states($order_id)), true);
             }
         }
 
@@ -800,7 +805,7 @@ class Orboni_Tutor_Orders
         return $id !== ''
             && in_array($id, self::sessions($order->id), true)
             && (string) ($session['client_reference_id'] ?? '') === (string) $order->id
-            && (string) (((array) ($session['metadata'] ?? []))['tutor_site'] ?? '') === Orboni_Tutor_Settings::site_key();
+            && Orboni_Tutor_Settings::is_site(((array) ($session['metadata'] ?? []))['tutor_site'] ?? '');
     }
 
     /**
@@ -833,6 +838,80 @@ class Orboni_Tutor_Orders
         return is_array($session) && self::belongs($order, $session)
             && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
             && ! empty($session['payment']);
+    }
+
+    /**
+     * A page that asks at least what the order costs now, in the store's
+     * currency: only such a page pays it ({@see complete()}). The student is
+     * never sent back to one that asks less (the order's total raised in the
+     * admin since it was made).
+     *
+     * @param  object  $order  the order's row
+     * @param  array<string, mixed>  $session
+     */
+    public static function covers($order, array $session)
+    {
+        $currency = Orboni_Tutor_Settings::currency();
+
+        return strtoupper((string) ($session['currency'] ?? '')) === $currency
+            && (int) ($session['amount_total'] ?? 0) >= Orboni_Tutor_Settings::minor((float) $order->total_price, $currency);
+    }
+
+    /**
+     * Whether the order's current page, as it was made, asks at least what
+     * the order costs now (`covers()` without reading it back).
+     *
+     * @param  object  $order  the order's row
+     */
+    public static function asks_due($order)
+    {
+        $currency = Orboni_Tutor_Settings::currency();
+        if (preg_match('/^(\d+)([a-z]+)$/', (string) self::meta((int) $order->id, self::META_AMOUNT), $priced) !== 1) {
+            return false;
+        }
+
+        return strtoupper($priced[2]) === $currency && (int) $priced[1] >= Orboni_Tutor_Settings::minor((float) $order->total_price, $currency);
+    }
+
+    /**
+     * What a Pending order of this plugin waits for, as its pages were last
+     * applied, for what the student is told: `moving` (on its way, or paid
+     * and being recorded), `held` (with the site, for its review), `part`
+     * (part of it on a page still open), `short` (a page paid less than the
+     * order costs now), `part_closed` (a page closed part paid), `reversing`
+     * (the money that paid it left the chain, its taking back not finished)
+     * or `reversed` (taken back: the enrolment paused).
+     *
+     * @param  object  $order  the order's row
+     */
+    public static function waits_for($order)
+    {
+        $order_id = (int) $order->id;
+        $step = (string) self::meta($order_id, self::META_STEP);
+        if (in_array($step, [self::PAYING, self::ENROLLING], true)) {
+            return 'moving';
+        }
+        $states = self::states($order_id);
+        if (in_array('processing', array_map(static function ($state) {
+            return (explode(':', (string) $state) + ['', ''])[1];
+        }, $states), true)) {
+            return 'moving';
+        }
+        if (in_array($step, [self::REVERSING, self::UNENROLLING], true)) {
+            return 'reversing';
+        }
+        if ($step === self::REVERSED_STEP) {
+            return 'reversed';
+        }
+        $current = (string) self::meta($order_id, self::META_SESSION);
+        foreach (['held' => ['open:held', 'expired:held', 'complete:held'], 'part' => ['open:partially_paid'], 'short' => ['complete:paid'], 'part_closed' => ['expired:partially_paid']] as $kind => $seen) {
+            if (array_intersect($seen, $states) !== []) {
+                // Part of it on the current page, which no longer asks what the order costs: the rest would not pay it.
+                return $kind === 'part' && ($states[$current] ?? '') === 'open:partially_paid' && ! self::asks_due($order) ? 'short' : $kind;
+            }
+        }
+
+        return 'moving';
     }
 
     /**
@@ -895,29 +974,80 @@ class Orboni_Tutor_Orders
 
     /**
      * Cancelled in the admin (or trashed) before the money came: not brought
-     * back by itself. Money that arrives anyway is said.
+     * back by itself. Money that arrives anyway is said, as the order is: a
+     * cancelled one, or one in the trash.
      *
      * @param  array<string, mixed>  $session
      */
     private static function left_alone($order, array $session)
     {
+        $order_id = (int) $order->id;
+        $id = (string) $session['id'];
         $payment = (string) ($session['payment_status'] ?? '');
+        $trash = $order->order_status === OrderModel::ORDER_TRASH;
+        $was = (explode(':', (string) (self::states($order_id)[$id] ?? '')) + ['', ''])[1];
+
+        // That money gone (it left the chain, or never confirmed; Orboni sends no event for it): said, and
+        // the order left as it is. An email only when money had arrived: one only on its way asked for nothing.
+        if ($payment === 'unpaid' && in_array($was, ['processing', 'held', 'partially_paid', 'paid'], true)) {
+            $text = sprintf(
+                /* translators: %s: Orboni checkout session id */
+                __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-tutor-lms'),
+                $id
+            ).' '.($trash
+                ? __('The order was left in the trash, and nothing is to be sent back for it.', 'orboni-for-tutor-lms')
+                : __('The order was left cancelled, and nothing is to be sent back for it.', 'orboni-for-tutor-lms'));
+            self::note($order_id, $text);
+            Orboni_Tutor_Log::error(sprintf('Order %d: the money on session %s (%s) of a cancelled order is gone.', $order_id, $id, $was));
+            if ($was !== 'processing') {
+                self::alert($order_id, 'vanished:'.$id.':'.$was, $text);
+            }
+
+            return;
+        }
         if (! in_array($payment, ['processing', 'partially_paid', 'held', 'paid'], true)) {
             return;
         }
 
-        $text = sprintf(
-            /* translators: 1: Orboni session id, 2: the amount received, with its currency */
-            __('A payment arrived for this cancelled order on Orboni session %1$s (%2$s received). The order was left cancelled: restore it, or send the money back from your wallet.', 'orboni-for-tutor-lms'),
-            (string) $session['id'],
-            self::money($session, 'amount_received')
-        );
-        self::note($order->id, $text);
-        Orboni_Tutor_Log::error(sprintf('Order %d: paid on session %s after it was cancelled.', $order->id, $session['id']));
-        // Money on its way is said again once it arrives, or vanishes.
-        if ($payment !== 'processing') {
-            self::alert($order->id, 'left_alone:'.$session['id'].':'.$payment, $text);
+        if ($payment === 'processing') {
+            // On its way, nothing arrived yet: said again once it arrives, or if it never does (read back meanwhile).
+            if ($trash) {
+                /* translators: %s: Orboni session id */
+                $text = __('A payment is on its way to Orboni session %s of this order, which is in the trash. Once it is final, or if it never arrives within two weeks of that page\'s end, a line here says so.', 'orboni-for-tutor-lms');
+            } else {
+                /* translators: %s: Orboni session id */
+                $text = __('A payment is on its way to Orboni session %s of this cancelled order. Once it is final, or if it never arrives within two weeks of that page\'s end, a line here says so.', 'orboni-for-tutor-lms');
+            }
+            self::note($order_id, sprintf($text, $id));
+
+            return;
         }
+        if (($session['review_reason'] ?? '') === 'reversed') {
+            // Part of what arrived left the chain: what changed, and what is left to settle; mailed again only for another amount.
+            if ($trash) {
+                /* translators: 1: Orboni session id, 2: the amount still counted as received, with its currency */
+                $text = __('Part of the money that arrived on Orboni session %1$s for this order, which is in the trash, left the chain (a reorganisation or a double spend); %2$s still counts as received. The order was left in the trash: send back only that amount, or restore the order.', 'orboni-for-tutor-lms');
+            } else {
+                /* translators: 1: Orboni session id, 2: the amount still counted as received, with its currency */
+                $text = __('Part of the money that arrived on Orboni session %1$s for this cancelled order left the chain (a reorganisation or a double spend); %2$s still counts as received. The order was left cancelled: send back only that amount, or restore the order.', 'orboni-for-tutor-lms');
+            }
+            $text = sprintf($text, $id, self::money($session, 'amount_received'));
+            self::note($order_id, $text);
+            self::alert($order_id, 'left_alone:'.$id.':reversed:'.self::money($session, 'amount_received'), $text);
+
+            return;
+        }
+        if ($trash) {
+            /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+            $text = __('A payment arrived for this order, which is in the trash, on Orboni session %1$s (%2$s received). The order was left in the trash: restore it, or send the money back from your wallet.', 'orboni-for-tutor-lms');
+        } else {
+            /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+            $text = __('A payment arrived for this cancelled order on Orboni session %1$s (%2$s received). The order was left cancelled: restore it, or send the money back from your wallet.', 'orboni-for-tutor-lms');
+        }
+        $text = sprintf($text, $id, self::money($session, 'amount_received'));
+        self::note($order_id, $text);
+        Orboni_Tutor_Log::error(sprintf('Order %d: paid on session %s after it was cancelled.', $order_id, $id));
+        self::alert($order_id, 'left_alone:'.$id.':'.$payment, $text);
     }
 
     /**
@@ -1437,11 +1567,12 @@ class Orboni_Tutor_Orders
     /**
      * Money held for review, or part of a payment, on another page of an
      * order that is paid already (by another of its pages, another way or by
-     * hand): a line once a page and kind, and one email. Money on its way is
-     * said once it arrives ("paid as well"), and nothing if it never does.
-     * An order marked paid by hand may have been marked so for this very
-     * money: it is not called extra then. Money said so, and then gone, is
-     * said again, with one email.
+     * hand): a line once a page and kind, and one email. Money on its way
+     * there is a line, with no email, and its state is kept: once it arrives
+     * it is said again ("paid as well", with an email), and so it is if it
+     * never does. An order marked paid by hand may have been marked so for
+     * this very money: it is not called extra then. Money said so, and then
+     * gone, is said again, with one email.
      *
      * @param  object  $order  the order's row
      * @param  array<string, mixed>  $session
@@ -1456,7 +1587,7 @@ class Orboni_Tutor_Orders
 
         // That money gone (it left the chain, or never confirmed): said, as it was said when it came. On an
         // order marked paid by hand, money that was on its way too, which may be what it was marked paid for.
-        if ($payment === 'unpaid' && in_array($was, $by_hand ? ['processing', 'held', 'partially_paid', 'paid'] : ['held', 'partially_paid', 'paid'], true)) {
+        if ($payment === 'unpaid' && in_array($was, ['processing', 'held', 'partially_paid', 'paid'], true)) {
             $text = sprintf(
                 /* translators: %s: Orboni checkout session id */
                 __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-tutor-lms'),
@@ -1466,17 +1597,35 @@ class Orboni_Tutor_Orders
                 : __('Nothing is to be sent back for it.', 'orboni-for-tutor-lms'));
             self::note($order_id, $text);
             Orboni_Tutor_Log::error(sprintf('Order %d: the money on session %s (%s) of an order paid already is gone.', $order_id, $id, $was));
-            self::alert($order_id, 'vanished:'.$id.':'.$was, $text);
+            // An email when money had arrived, or on an order marked paid by hand, which may have been marked so for it;
+            // money only on its way to a page of an order paid otherwise asked for nothing.
+            if ($was !== 'processing' || $by_hand) {
+                self::alert($order_id, 'vanished:'.$id.':'.$was, $text);
+            }
             self::set_state($order_id, $session);
 
             return;
         }
-        if (! in_array($payment, ['held', 'partially_paid'], true)) {
+        if (! in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
             return;
         }
 
         // Part paid while open, then when the page closed: the same to do, said once.
         if ($was !== $payment) {
+            if ($payment === 'processing') {
+                // Nothing to do yet: said, and kept, so that its arrival or its loss is said too.
+                if ($by_hand) {
+                    /* translators: %s: Orboni checkout session id */
+                    $text = __('A payment is on its way to Orboni payment page %s of this order, which was marked paid by hand. Once it is final, or if it never arrives within two weeks of that page\'s end, a line here says so.', 'orboni-for-tutor-lms');
+                } else {
+                    /* translators: %s: Orboni checkout session id */
+                    $text = __('A payment is on its way to Orboni payment page %s of this order, which is paid already. It does not pay this order: once it is final, or if it never arrives within two weeks of that page\'s end, a line here says so.', 'orboni-for-tutor-lms');
+                }
+                self::note($order_id, sprintf($text, $id));
+                self::set_state($order_id, $session);
+
+                return;
+            }
             if ($payment === 'held') {
                 $kind = 'held';
                 $text = sprintf(

@@ -291,8 +291,8 @@ class Orboni_Tutor_Payment extends BasePayment
 
         $id = (string) ($object['id'] ?? '');
         $reference = (string) ($object['client_reference_id'] ?? '');
-        $site = (string) (((array) ($object['metadata'] ?? []))['tutor_site'] ?? '');
-        if (preg_match(Orboni_Tutor_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || $site !== Orboni_Tutor_Settings::site_key()) {
+        $site = ((array) ($object['metadata'] ?? []))['tutor_site'] ?? '';
+        if (preg_match(Orboni_Tutor_Api::SESSION_ID, $id) !== 1 || ! ctype_digit($reference) || ! Orboni_Tutor_Settings::is_site($site)) {
             // Another site's, or a payment link's: not ours to act on.
             self::answer(200, 'ignored');
         }
